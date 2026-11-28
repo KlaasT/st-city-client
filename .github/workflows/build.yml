@@ -19,6 +19,10 @@ on:
       starchat_ref:
         description: 'StarChat commit or tag (empty: the pin in st-city/package.json)'
         required: false
+      prerelease:
+        description: 'Publish as pre-release (download page only, not served by /updates)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -28,18 +32,22 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
       starchat_ref: ${{ steps.starchat.outputs.ref }}
     steps:
       - id: version
         shell: bash
         env:
           VERSION: ${{ github.event.client_payload.version || github.event.inputs.version }}
+          # A pre-release of st-city (dispatch) or the checkbox (manual run)
+          PRERELEASE: ${{ github.event.client_payload.prerelease == true || github.event.inputs.prerelease == 'true' }}
         run: |
           if ! printf '%s' "$VERSION" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
             echo "::error::Version \"$VERSION\" is not a semver tag"
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Checkout st-city (package.json only)
         uses: actions/checkout@v4
@@ -130,7 +138,8 @@ jobs:
             starchat/desktop/dist/*.exe
             starchat/desktop/dist/*.AppImage
             starchat/desktop/dist/*.blockmap
-            starchat/desktop/dist/latest*.yml
+            starchat/desktop/dist/*.yml
+            !starchat/desktop/dist/builder-debug.yml
           if-no-files-found: error
 
   release:
@@ -165,7 +174,9 @@ jobs:
             printf 'Built from StarChat %s.\n' "$STARCHAT_REF"
           } > "$RUNNER_TEMP/notes.md"
 
+      # VERSION names the release /updates serves, pre-releases leave it alone
       - name: Update version file
+        if: needs.prepare.outputs.prerelease != 'true'
         shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -191,6 +202,9 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.version }}
           name: ${{ env.RELEASE_NAME }}
           draft: false
+          # A pre-release never becomes "latest", so /updates keeps serving the release before
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: false
           body_path: ${{ runner.temp }}/notes.md
           files: |
