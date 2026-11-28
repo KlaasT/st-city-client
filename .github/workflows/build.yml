@@ -1,126 +1,136 @@
 name: Build & Release Electron App
 
+# Builds the ST-City edition of the StarChat desktop app (github.com/starchat-irc/starchat,
+# folder desktop/) for Windows and Linux and publishes it as a release of this repo.
+# st-city.net/updates serves latest*.yml and the installers of the latest release.
+#
+# The edition (electron/edition) comes from the private st-city repo at the given tag.
+# StarChat is checked out at the commit st-city pins in its package.json, so the installer
+# carries the same chat as the update bundle under st-city.net/desktop-chat.
+
 on:
   repository_dispatch:
     types: [build-electron]
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version tag (e.g. v0.0.9)'
+        description: 'Version tag of st-city (e.g. v0.2.0)'
         required: true
+      starchat_ref:
+        description: 'StarChat commit or tag (empty: the pin in st-city/package.json)'
+        required: false
+
+permissions:
+  contents: read
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
-      release_name: ${{ steps.version.outputs.release_name }}
-      release_body: ${{ steps.version.outputs.release_body }}
+      starchat_ref: ${{ steps.starchat.outputs.ref }}
     steps:
       - id: version
         shell: bash
+        env:
+          VERSION: ${{ github.event.client_payload.version || github.event.inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
-            echo "version=${{ github.event.client_payload.version }}" >> "$GITHUB_OUTPUT"
-            echo "release_name=${{ github.event.client_payload.release_name }}" >> "$GITHUB_OUTPUT"
-            echo "release_body<<EOF" >> "$GITHUB_OUTPUT"
-            echo '${{ github.event.client_payload.release_body }}' >> "$GITHUB_OUTPUT"
-            echo "EOF" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
-            echo "release_name=ST-City Chat ${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
-            echo "release_body=Manual build" >> "$GITHUB_OUTPUT"
+          if ! printf '%s' "$VERSION" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Version \"$VERSION\" is not a semver tag"
+            exit 1
           fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout st-city (package.json only)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/st-city
+          ref: ${{ steps.version.outputs.version }}
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+          path: source
+          sparse-checkout: package.json
+          sparse-checkout-cone-mode: false
+
+      - id: starchat
+        shell: bash
+        env:
+          REF_INPUT: ${{ github.event.inputs.starchat_ref }}
+        run: |
+          ref="$REF_INPUT"
+          if [ -z "$ref" ]; then
+            # "starchat": "https://codeload.github.com/starchat-irc/starchat/tar.gz/<commit>"
+            ref=$(node -p "(require('./source/package.json').dependencies.starchat || '').split('/').pop()")
+          fi
+          if [ -z "$ref" ]; then
+            echo "::error::No StarChat commit found in st-city/package.json"
+            exit 1
+          fi
+          echo "StarChat $ref"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            platform: linux
-            command: dist:linux
           - os: windows-latest
             platform: win
-            command: dist:win
+            target: --win
+          - os: ubuntu-latest
+            platform: linux
+            target: --linux
 
     runs-on: ${{ matrix.os }}
+    env:
+      STARCHAT_VERSION: ${{ needs.prepare.outputs.version }}
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
     steps:
-      - name: Checkout public repo (release metadata)
+      - name: Checkout StarChat
         uses: actions/checkout@v4
+        with:
+          repository: starchat-irc/starchat
+          ref: ${{ needs.prepare.outputs.starchat_ref }}
+          path: starchat
 
-      - name: Checkout Electron source from private repo
+      - name: Checkout ST-City edition from private repo
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/st-city
           ref: ${{ needs.prepare.outputs.version }}
           token: ${{ secrets.PRIVATE_REPO_PAT }}
           path: source
+          sparse-checkout: electron/edition
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: |
-            source/package-lock.json
-            source/electron/package-lock.json
+            starchat/package-lock.json
+            starchat/desktop/package-lock.json
 
-      - name: Setup PHP
-        uses: shivammathur/setup-php@v2
-        with:
-          php-version: '8.4'
-          extensions: mbstring, dom, fileinfo
-          coverage: none
+      - run: npm ci
+        working-directory: starchat
+      - run: npm ci
+        working-directory: starchat/desktop
 
-      - name: Install dependencies (Laravel base)
-        run: npm ci --prefix source
-
-      - name: Install dependencies (Electron)
-        run: npm ci --prefix source/electron
-
-      - name: Verify chat build script exists in source/package.json
+      - name: Build desktop app
+        working-directory: starchat/desktop
         shell: bash
-        run: |
-          test -f source/package.json
-          npm run --prefix source | sed -n '/^Scripts available in/,/^$/p'
-
-      - name: Install Composer dependencies (if needed)
-        shell: bash
-        run: |
-          if [ -f source/composer.json ] && [ ! -d source/vendor ]; then
-            composer install --working-dir=source --no-interaction --no-progress --prefer-dist --ignore-platform-req=ext-sodium
-          fi
-
-      - name: Prepare Laravel environment for artisan
-        shell: bash
-        run: |
-          php -r "file_exists('source/.env') || copy('source/.env.example', 'source/.env');"
-          php source/artisan key:generate --force
-
-      - name: Build Common Views
-        run: npm run --prefix source build
-        
-      - name: Build Common Views (chat-dist)
-        run: npm run --prefix source build:chat
-
-      - name: Build Electron app
-        run: npm run --prefix source/electron ${{ matrix.command }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/build.mjs dist --edition "$GITHUB_WORKSPACE/source/electron/edition" ${{ matrix.target }} --publish never
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: electron-${{ matrix.platform }}
           path: |
-            source/electron/dist/*.exe
-            source/electron/dist/*.AppImage
-            source/electron/dist/*.deb
-            source/electron/dist/*.yml
-            source/electron/dist/*.yaml
-            source/electron/dist/*.blockmap
+            starchat/desktop/dist/*.exe
+            starchat/desktop/dist/*.AppImage
+            starchat/desktop/dist/*.blockmap
+            starchat/desktop/dist/latest*.yml
           if-no-files-found: error
 
   release:
@@ -139,34 +149,52 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      # Release texts come in through env, never pasted into the script: a quote in them
+      # would end the string and run the rest as a command.
+      - name: Release notes
+        shell: bash
+        env:
+          RELEASE_NAME: ${{ github.event.client_payload.release_name }}
+          RELEASE_BODY: ${{ github.event.client_payload.release_body }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          STARCHAT_REF: ${{ needs.prepare.outputs.starchat_ref }}
+        run: |
+          echo "RELEASE_NAME=${RELEASE_NAME:-ST-City Chat $VERSION}" >> "$GITHUB_ENV"
+          {
+            if [ -n "$RELEASE_BODY" ]; then printf '%s\n\n' "$RELEASE_BODY"; else printf 'Manual build\n\n'; fi
+            printf 'Built from StarChat %s.\n' "$STARCHAT_REF"
+          } > "$RUNNER_TEMP/notes.md"
+
       - name: Update version file
         shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          echo "${{ needs.prepare.outputs.version }}" > VERSION
+          echo "$VERSION" > VERSION
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add VERSION
-          git diff --cached --quiet || git commit -m "Release ${{ needs.prepare.outputs.version }}"
+          git diff --cached --quiet || git commit -m "Release $VERSION"
           git push
 
       - name: Create tag
         shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          git tag -f "${{ needs.prepare.outputs.version }}"
-          git push -f origin "${{ needs.prepare.outputs.version }}"
+          git tag -f "$VERSION"
+          git push -f origin "$VERSION"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.version }}
-          name: ${{ needs.prepare.outputs.release_name }}
+          name: ${{ env.RELEASE_NAME }}
           draft: false
           generate_release_notes: false
-          body: ${{ needs.prepare.outputs.release_body }}
+          body_path: ${{ runner.temp }}/notes.md
           files: |
             artifacts/**/*.exe
             artifacts/**/*.AppImage
-            artifacts/**/*.deb
-            artifacts/**/*.yml
-            artifacts/**/*.yaml
             artifacts/**/*.blockmap
+            artifacts/**/*.yml
